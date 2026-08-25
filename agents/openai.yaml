@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skill Security Scanner"
+  short_description: "Safely triage untrusted Codex skills"
+  default_prompt: "Use $scan-skill-security to statically scan this skill without executing its contents."
