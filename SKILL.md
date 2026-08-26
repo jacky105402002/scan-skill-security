@@ -2,7 +2,7 @@
 name: scan-skill-security
 description: Statically inspect a Codex skill or untrusted skill repository for credential theft, exfiltration, prompt-based abuse, unsafe commands, persistence, privilege escalation, executable payloads, deceptive files, and exposed secrets. Use before installing, loading, or running an unfamiliar skill; this is a triage scan, not proof that the target is safe.
 metadata:
-  version: "1.0.0"
+  version: "1.0.1"
   security_model: "static-analysis-only"
 ---
 
@@ -25,7 +25,7 @@ Treat every target as untrusted. Keep it outside the active skills directory unt
 
 1. Record the source URL and immutable commit when the source is Git.
 2. Inventory the tree before checkout. Block path traversal, absolute paths, symlinks, submodules, device files, and unexpected executable modes from automatic extraction.
-3. Run `scripts/scan_skill.py` directly against the bare Git directory when possible. It clears inherited `GIT_*` settings, disables lazy fetching and replacement objects, rejects alternates, applies resource limits, and never invokes a shell. For a local directory, scan without following links and treat concurrent changes as incomplete coverage.
+3. Run `scripts/scan_skill.py` directly against the bare Git directory when possible. It clears inherited `GIT_*` settings, disables lazy fetching and replacement objects, rejects alternates, applies resource limits, and never invokes a shell. It scans UTF-8, BOM-declared UTF-16/UTF-32, and conservatively detected BOM-less Unicode text; unreliable decoding makes coverage incomplete. For a local directory, scan without following links and treat unreadable files or concurrent changes as incomplete coverage.
 4. Review every critical and high finding in its surrounding source context without executing it. Treat medium findings as required human review, not automatic guilt.
 5. Treat dependency manifests, MCP declarations, archives, active documents, and external domains as supply-chain review surfaces. Do not install dependencies merely to scan them. If an ecosystem vulnerability scanner is already trusted and available, give it only sanitized manifest or lock files.
 6. If a host antivirus is available, scan only a sanitized copy containing validated regular files. Record the product, signature state when accessible, command, time, and exit result. Do not describe an unavailable or access-denied antivirus check as passed.
@@ -33,6 +33,7 @@ Treat every target as untrusted. Keep it outside the active skills directory unt
    - `BLOCK`: one or more critical or high findings.
    - `REVIEW`: medium findings but no high or critical findings.
    - `NO_OBVIOUS_HIGH_RISK_INDICATORS`: only low findings or none.
+   - `INCOMPLETE`: one or more files or archive indexes could not be inspected within the safety limits. Treat the scan as failed even when known findings are low.
 8. Do not install the scanned skill automatically. Ask for separate authorization after presenting the report when installation is desired.
 
 ## Scanner commands
@@ -54,7 +55,7 @@ python scripts/export_sanitized_git.py --git-dir <bare-repo.git> \
   --ref <immutable-commit> --output <new-empty-directory>
 ```
 
-The secure default is `--fail-on medium`: `REVIEW` and `BLOCK` exit `2`; only a completed scan with low findings or none exits `0`. Use `--overwrite` only when replacing a known report is intentional. A zero exit code is not a safety guarantee; always read the report.
+The secure default is `--fail-on medium`: `REVIEW` and `BLOCK` exit `2`; `INCOMPLETE` always exits `3` regardless of `--fail-on`; only a completed scan with low findings or none exits `0`. Use `--overwrite` only when replacing a known report is intentional. A zero exit code is not a safety guarantee; always read the report.
 
 Only use the exporter after the Git-object scan has completed. It refuses unsafe paths, links, submodules, special modes, case-colliding names, and non-portable Windows names before writing any target file. Its purpose is a byte-identical copy for a host antivirus; never use it as an installation step.
 

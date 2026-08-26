@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 scan-reports/
+scan-results/
 *.tmp
 .DS_Store
 Thumbs.db

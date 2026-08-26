@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 
-SCANNER_VERSION = "1.0.0"
+SCANNER_VERSION = "1.0.1"
 DEFAULT_MAX_BYTES = 25 * 1024 * 1024
 DEFAULT_MAX_FILES = 10_000
 DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
@@ -37,6 +38,7 @@ DEFAULT_GIT_TIMEOUT_SECONDS = 30
 MAX_GIT_TREE_BYTES = 64 * 1024 * 1024
 MAX_GIT_METADATA_ENTRIES = 100_000
 MAX_ARCHIVE_ENTRIES = 10_000
+MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES = 16 * 1024 * 1024
 IO_CHUNK_BYTES = 1024 * 1024
 SEVERITY_ORDER = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 RUNNABLE_EXTENSIONS = {
@@ -117,6 +119,26 @@ class TextRule:
     pattern: re.Pattern[str]
     message: str
     active_only: bool = True
+
+
+@dataclass(frozen=True)
+class DecodedText:
+    text: str | None
+    encoding: str | None
+    reliable: bool
+    note: str | None = None
+
+
+class ArchiveFormatError(RuntimeError):
+    """The ZIP index could not be validated without extraction."""
+
+
+class ArchiveResourceLimit(RuntimeError):
+    """The ZIP index exceeds a pre-parse resource limit."""
+
+    def __init__(self, rule_id: str, message: str) -> None:
+        super().__init__(message)
+        self.rule_id = rule_id
 
 
 def rx(pattern: str) -> re.Pattern[str]:
@@ -351,9 +373,14 @@ class Scanner:
         extension = PurePosixPath(path.replace("\\", "/")).suffix.lower()
         self._scan_magic(path, extension, data)
         self._scan_archive(path, extension, data)
-        text = decode_text(data, extension)
+        decoded = decode_text(data, extension)
+        text = decoded.text
         if text is None:
             return
+        if not decoded.reliable:
+            note = decoded.note or "Text content could not be decoded reliably."
+            self.add("medium", "coverage", "LOSSY_TEXT_DECODE", path, None, note)
+            self.mark_incomplete(f"Text decoding was incomplete for {path}: {note}")
         self._scan_unicode(path, text)
         self._scan_secrets(path, text)
         self._collect_domains(text)
@@ -425,13 +452,11 @@ class Scanner:
         self.add("medium", "archive", "NESTED_ARCHIVE", path, None,
                  "Contains an archive; the scanner inspects its index but does not extract it.")
         try:
+            expected_entries = preflight_zip_central_directory(data)
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 entries = archive.infolist()
-                if len(entries) > MAX_ARCHIVE_ENTRIES:
-                    self.add("high", "archive", "ARCHIVE_ENTRY_LIMIT", path, None,
-                             f"Archive contains {len(entries)} entries, above the limit of {MAX_ARCHIVE_ENTRIES}.")
-                    self.mark_incomplete(f"Archive entry limit exceeded: {path}")
-                    entries = entries[:MAX_ARCHIVE_ENTRIES]
+                if len(entries) != expected_entries:
+                    raise ArchiveFormatError("ZIP parser entry count differs from the validated central directory.")
                 compressed = 0
                 uncompressed = 0
                 encrypted = False
@@ -469,9 +494,13 @@ class Scanner:
                 if runnable_content:
                     self.add("high", "executable-content", "ARCHIVE_RUNNABLE_CONTENT", path, None,
                              "Archive index contains a high-risk executable or shortcut file.")
-        except (OSError, zipfile.BadZipFile, RuntimeError):
+        except ArchiveResourceLimit as error:
+            self.add("high", "archive", error.rule_id, path, None, str(error))
+            self.mark_incomplete(f"Archive resource limit prevented complete inspection: {path}")
+        except (ArchiveFormatError, OSError, zipfile.BadZipFile, RuntimeError):
             self.add("medium", "archive", "MALFORMED_ARCHIVE", path, None,
                      "Archive index could not be parsed safely.")
+            self.mark_incomplete(f"Archive index could not be inspected completely: {path}")
 
     def _scan_unicode(self, path: str, text: str) -> None:
         for character, name in BIDI_OR_INVISIBLE.items():
@@ -534,23 +563,184 @@ def detect_magic(data: bytes) -> str | None:
     return None
 
 
-def decode_text(data: bytes, extension: str) -> str | None:
+def preflight_zip_central_directory(data: bytes) -> int:
+    """Validate and bound a classic single-disk ZIP central directory before zipfile parses it."""
+    minimum_eocd_size = 22
+    search_start = max(0, len(data) - (65_535 + minimum_eocd_size))
+    eocd_offset = data.rfind(b"PK\x05\x06", search_start)
+    while eocd_offset >= 0:
+        if eocd_offset + minimum_eocd_size <= len(data):
+            comment_length = struct.unpack_from("<H", data, eocd_offset + 20)[0]
+            if eocd_offset + minimum_eocd_size + comment_length == len(data):
+                break
+        eocd_offset = data.rfind(b"PK\x05\x06", search_start, eocd_offset)
+    if eocd_offset < 0:
+        raise ArchiveFormatError("ZIP end-of-central-directory record is missing or malformed.")
+
+    try:
+        (
+            _signature,
+            disk_number,
+            central_directory_disk,
+            entries_on_disk,
+            declared_entries,
+            central_directory_size,
+            central_directory_offset,
+            _comment_length,
+        ) = struct.unpack_from("<4s4H2LH", data, eocd_offset)
+    except struct.error as error:
+        raise ArchiveFormatError("ZIP end-of-central-directory record is truncated.") from error
+
+    if (
+        declared_entries == 0xFFFF
+        or entries_on_disk == 0xFFFF
+        or central_directory_size == 0xFFFFFFFF
+        or central_directory_offset == 0xFFFFFFFF
+    ):
+        raise ArchiveResourceLimit(
+            "ZIP64_UNSUPPORTED",
+            "ZIP64 archives are not inspected by the bounded archive parser.",
+        )
+    if disk_number != 0 or central_directory_disk != 0 or entries_on_disk != declared_entries:
+        raise ArchiveResourceLimit(
+            "MULTIDISK_ARCHIVE_UNSUPPORTED",
+            "Multi-disk ZIP archives are not inspected by the bounded archive parser.",
+        )
+    if declared_entries > MAX_ARCHIVE_ENTRIES:
+        raise ArchiveResourceLimit(
+            "ARCHIVE_ENTRY_LIMIT",
+            f"Archive declares {declared_entries} entries, above the limit of {MAX_ARCHIVE_ENTRIES}.",
+        )
+    if central_directory_size > MAX_ARCHIVE_CENTRAL_DIRECTORY_BYTES:
+        raise ArchiveResourceLimit(
+            "ARCHIVE_DIRECTORY_LIMIT",
+            "Archive central directory exceeds the configured pre-parse byte limit.",
+        )
+
+    central_directory_end = central_directory_offset + central_directory_size
+    if central_directory_end > eocd_offset or central_directory_end > len(data):
+        raise ArchiveFormatError("ZIP central directory points outside the validated archive bounds.")
+
+    cursor = central_directory_offset
+    actual_entries = 0
+    while cursor < central_directory_end:
+        if cursor + 46 > central_directory_end or data[cursor:cursor + 4] != b"PK\x01\x02":
+            raise ArchiveFormatError("ZIP central directory contains a malformed entry header.")
+        try:
+            name_length, extra_length, comment_length = struct.unpack_from("<HHH", data, cursor + 28)
+        except struct.error as error:
+            raise ArchiveFormatError("ZIP central directory entry is truncated.") from error
+        entry_end = cursor + 46 + name_length + extra_length + comment_length
+        if entry_end > central_directory_end:
+            raise ArchiveFormatError("ZIP central directory entry exceeds the declared directory bounds.")
+        raw_name = data[cursor + 46:cursor + 46 + name_length]
+        if b"\x00" in raw_name:
+            raise ArchiveFormatError("ZIP central directory contains a NUL byte in an entry name.")
+        actual_entries += 1
+        if actual_entries > MAX_ARCHIVE_ENTRIES:
+            raise ArchiveResourceLimit(
+                "ARCHIVE_ENTRY_LIMIT",
+                f"Archive contains more than the limit of {MAX_ARCHIVE_ENTRIES} central-directory entries.",
+            )
+        cursor = entry_end
+
+    if cursor != central_directory_end or actual_entries != declared_entries:
+        raise ArchiveFormatError("ZIP central directory entry count does not match its declaration.")
+    return actual_entries
+
+
+def likely_bomless_unicode_encoding(data: bytes) -> str | None:
+    sample = data[:8192]
+    quads = len(sample) // 4
+    if quads >= 4:
+        ascii_le = sum(
+            sample[index * 4] in b"\t\n\r" or 32 <= sample[index * 4] <= 126
+            for index in range(quads)
+        )
+        zeros_le = sum(
+            sample[index * 4 + offset] == 0
+            for index in range(quads)
+            for offset in (1, 2, 3)
+        )
+        ascii_be = sum(
+            sample[index * 4 + 3] in b"\t\n\r" or 32 <= sample[index * 4 + 3] <= 126
+            for index in range(quads)
+        )
+        zeros_be = sum(
+            sample[index * 4 + offset] == 0
+            for index in range(quads)
+            for offset in (0, 1, 2)
+        )
+        if ascii_le / quads >= 0.60 and zeros_le / (quads * 3) >= 0.80:
+            return "utf-32-le"
+        if ascii_be / quads >= 0.60 and zeros_be / (quads * 3) >= 0.80:
+            return "utf-32-be"
+
+    pairs = len(sample) // 2
+    if pairs >= 4:
+        even_zeros = sum(sample[index * 2] == 0 for index in range(pairs))
+        odd_zeros = sum(sample[index * 2 + 1] == 0 for index in range(pairs))
+        if odd_zeros / pairs >= 0.30 and even_zeros / pairs <= 0.10:
+            return "utf-16-le"
+        if even_zeros / pairs >= 0.30 and odd_zeros / pairs <= 0.10:
+            return "utf-16-be"
+    return None
+
+
+def decode_text(data: bytes, extension: str) -> DecodedText:
     if not data:
-        return ""
+        return DecodedText("", "empty", True)
     if b"\x00" in data[:8192] and extension not in TEXT_EXTENSIONS:
-        return None
+        return DecodedText(None, None, True)
+
+    bom_encodings = (
+        (b"\xff\xfe\x00\x00", "utf-32"),
+        (b"\x00\x00\xfe\xff", "utf-32"),
+        (b"\xef\xbb\xbf", "utf-8-sig"),
+        (b"\xff\xfe", "utf-16"),
+        (b"\xfe\xff", "utf-16"),
+    )
+    for marker, encoding in bom_encodings:
+        if not data.startswith(marker):
+            continue
+        try:
+            return DecodedText(data.decode(encoding), encoding, True)
+        except UnicodeDecodeError:
+            return DecodedText(
+                data.decode(encoding, errors="replace"), encoding, False,
+                f"Declared {encoding} text is malformed and required replacement characters.",
+            )
+
+    guessed_encoding = likely_bomless_unicode_encoding(data) if extension in TEXT_EXTENSIONS else None
+    if guessed_encoding:
+        try:
+            return DecodedText(data.decode(guessed_encoding), guessed_encoding, True)
+        except UnicodeDecodeError:
+            return DecodedText(
+                data.decode(guessed_encoding, errors="replace"), guessed_encoding, False,
+                f"Probable {guessed_encoding} text is malformed and required replacement characters.",
+            )
+
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         if extension not in TEXT_EXTENSIONS:
-            return None
-        text = data.decode("utf-8", errors="replace")
+            return DecodedText(None, None, True)
+        return DecodedText(
+            data.decode("utf-8", errors="replace"), "utf-8-lossy", False,
+            "Active or textual content is not valid UTF-8 and has no reliable UTF-16/UTF-32 signature.",
+        )
+    if extension in TEXT_EXTENSIONS and "\x00" in text:
+        return DecodedText(
+            text, "utf-8-with-nul", False,
+            "Text content contains NUL bytes without a reliable UTF-16/UTF-32 signature.",
+        )
     sample = text[:8192]
     if extension not in TEXT_EXTENSIONS and sample:
         printable = sum(character.isprintable() or character in "\r\n\t" for character in sample)
         if printable / len(sample) < 0.85:
-            return None
-    return text
+            return DecodedText(None, None, True)
+    return DecodedText(text, "utf-8", True)
 
 
 def is_active_instruction(path: str, extension: str) -> bool:
@@ -1037,6 +1227,7 @@ def scan_directory(scanner: Scanner, root: Path) -> None:
             except OSError as error:
                 scanner.add("medium", "coverage", "UNREADABLE_FILE", relative, None,
                             f"File metadata could not be read: {error.__class__.__name__}.")
+                scanner.mark_incomplete(f"File metadata could not be read: {relative}")
                 continue
             if stat.S_ISLNK(metadata.st_mode) or is_link_like(candidate):
                 scanner.record_skipped(
@@ -1071,7 +1262,7 @@ def scan_directory(scanner: Scanner, root: Path) -> None:
             scanner.scan_blob(relative, mode, data)
 
 
-def verdict_for(findings: Iterable[Finding]) -> str:
+def finding_verdict_for(findings: Iterable[Finding]) -> str:
     severities = {finding.severity for finding in findings}
     if "critical" in severities or "high" in severities:
         return "BLOCK"
@@ -1086,6 +1277,7 @@ def build_report(scanner: Scanner, source: dict[str, str | None]) -> dict[str, o
         key=lambda item: (-SEVERITY_ORDER[item.severity], item.path, item.line or 0, item.rule_id),
     )
     counts = Counter(finding.severity for finding in sorted_findings)
+    finding_verdict = finding_verdict_for(sorted_findings)
     return {
         "schema_version": 1,
         "scanner": {"name": "scan-skill-security", "version": SCANNER_VERSION},
@@ -1110,7 +1302,8 @@ def build_report(scanner: Scanner, source: dict[str, str | None]) -> dict[str, o
                 "max_findings": scanner.max_findings,
             },
         },
-        "verdict": verdict_for(sorted_findings),
+        "verdict": "INCOMPLETE" if not scanner.coverage_complete else finding_verdict,
+        "finding_verdict": finding_verdict,
         "summary": {
             "files": len(scanner.files),
             "bytes": scanner.total_bytes,
@@ -1153,12 +1346,16 @@ def markdown_report(report: dict[str, object]) -> str:
         f"- Containment: `{report['containment']['mode']}`; target executed: `false`",
         f"- Coverage: {summary['files']} files / {summary['bytes']} bytes; {summary['skipped_files']} skipped",
         f"- Coverage complete: `{str(report['coverage']['complete']).lower()}`",
+        f"- Finding verdict: `{report['finding_verdict']}`",
         f"- Failure threshold: `{report.get('execution_policy', {}).get('fail_on', 'not recorded')}`",
         f"- Findings: {summary['critical']} critical, {summary['high']} high, {summary['medium']} medium, {summary['low']} low",
         "",
-        "## Findings",
-        "",
     ]
+    if not report["coverage"]["complete"]:
+        lines.extend(["## Coverage notes", ""])
+        lines.extend(f"- {note}" for note in report["coverage"]["notes"])
+        lines.append("")
+    lines.extend(["## Findings", ""])
     if not findings:
         lines.append("No rule matches were found.")
     else:
@@ -1270,6 +1467,15 @@ def parse_arguments() -> argparse.Namespace:
     return args
 
 
+def exit_code_for(scanner: Scanner, fail_on: str) -> int:
+    if not scanner.coverage_complete:
+        return 3
+    if fail_on == "none":
+        return 0
+    threshold = SEVERITY_ORDER[fail_on]
+    return 2 if any(SEVERITY_ORDER[finding.severity] >= threshold for finding in scanner.findings) else 0
+
+
 def main() -> int:
     args = parse_arguments()
     scanner = Scanner(
@@ -1320,10 +1526,7 @@ def main() -> int:
     else:
         print(f"verdict={report['verdict']} files={report['summary']['files']} findings={report['summary']['findings']}")
 
-    if args.fail_on == "none":
-        return 0
-    threshold = SEVERITY_ORDER[args.fail_on]
-    return 2 if any(SEVERITY_ORDER[finding.severity] >= threshold for finding in scanner.findings) else 0
+    return exit_code_for(scanner, args.fail_on)
 
 
 if __name__ == "__main__":
