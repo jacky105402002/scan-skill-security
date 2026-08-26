@@ -1,6 +1,6 @@
-# `scan-skill-security` 1.0.0 資安審查
+# `scan-skill-security` 1.0.1 資安審查
 
-審查日期：2026-08-25
+審查日期：2026-08-26
 審查範圍：`SKILL.md`、UI metadata、靜態掃描器、安全匯出器與行為測試。
 
 ## 結論
@@ -9,7 +9,17 @@
 
 `NO_OBVIOUS_HIGH_RISK_INDICATORS` 只代表規則沒有發現明顯高風險指標，不等於安全認證。
 
-## 已修正問題
+## 1.0.1 P0 修正
+
+| 風險 | 1.0.0 問題 | 1.0.1 修正 |
+|---|---|---|
+| 高 | `--fail-on high` 或 `--fail-on none` 可能讓 coverage 不完整的掃描回傳成功 | 新增 `INCOMPLETE` 結果；coverage 不完整固定 exit `3`，不受 finding threshold 影響 |
+| 高 | UTF-16／UTF-32 script 可能被當成含 NUL 的文字，避開命令與 prompt 規則 | 支援 BOM 宣告的 UTF-16／UTF-32 與保守的無 BOM 偵測；不可靠解碼會產生 `LOSSY_TEXT_DECODE` 並標示 coverage 不完整 |
+| 高 | `zipfile.infolist()` 在 entry limit 生效前可能先解析過大的 central directory | 在交給 `zipfile` 前驗證 EOCD、central directory byte size、實際 entry count、entry bounds 與 NUL filenames；ZIP64、多磁碟與超限格式 fail-closed |
+| 中 | 讀取檔案 metadata 失敗只產生 finding，coverage 仍可能顯示完整 | `UNREADABLE_FILE` 現在同步標示 coverage 不完整 |
+| 中 | 畸形 ZIP 只有 medium finding，沒有揭露 archive coverage 缺口 | `MALFORMED_ARCHIVE` 現在同步標示 coverage 不完整 |
+
+## 1.0.0 已修正問題
 
 | 風險 | 原問題 | 1.0.0 修正 |
 |---|---|---|
@@ -29,11 +39,13 @@
 - 正常 skill：無明顯高風險指標。
 - 英文與中文 prompt override／隱瞞／憑證蒐集：阻擋。
 - 下載即執行、encoded execution、反向 shell、LOLBins：阻擋。
+- UTF-16 LE／BE、UTF-32 LE／BE 與無 BOM UTF-16LE 下載即執行樣本：阻擋且 coverage 完整。
+- 無法可靠解碼的 active script：`INCOMPLETE`，所有 `--fail-on` 設定皆回傳 exit `3`。
 - 偽裝 PE、Java class、WebAssembly、執行模式：偵測。
-- PDF active content、Office VBA、ZIP traversal 與 archive symlink：偵測或阻擋。
+- PDF active content、Office VBA、ZIP traversal 與 archive symlink：偵測或阻擋；畸形或超限 ZIP：`INCOMPLETE`。
 - Git alternates、target 內報告、既有報告覆寫、資源上限：fail-closed。
 - 安全匯出後 18/18 個檔案的 SHA-256 與原始 Git blob 相同。
-- 使用 1.0.0 回歸掃描指定 repo：coverage 完整，結果仍為 `REVIEW`，0 critical、0 high、2 medium，預設 exit `2`。
+- 使用 1.0.1 回歸掃描指定 repo：coverage 完整時依 finding threshold 回傳；coverage 不完整時固定為 `INCOMPLETE`／exit `3`。
 - Microsoft Defender 對 byte-identical 匯出副本回報 `found no threats`；簽章版本因權限不足無法讀取。
 
 官方 `quick_validate.py` 在目前 Codex runtime 因缺少 PyYAML 而無法啟動。替代驗證已檢查 frontmatter 格式、允許欄位、命名、description 限制、未完成 placeholder、UI invocation metadata，並完整執行上述行為測試。
